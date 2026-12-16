@@ -1,0 +1,156 @@
+# Reference copy of the original planner automation (state of 2026-12-09, after removing
+# the 1 ct tie threshold). Entity ids were replaced by generic names; only used by the tests.
+id: batterie_dynamisch_nach_tibber_preis
+alias: 'Batterie: Dynamisch nach Tibber-Preis'
+description: 'Plant über die ganze bekannte Tibber-Preiskurve (heute, ab ca. 13 Uhr auch morgen) per dynamischer Programmierung den günstigsten Fahrplan für den Hausakku: Für jeden 15-min-Slot wird zwischen Eigenverbrauch (Akku deckt Hauslast), Halten und Netzladen (3 kW) gewählt, so dass die Stromkosten bis zum Ende der bekannten Preise minimal sind. Akkuinhalt geht damit automatisch in die teuersten Slots; nachgeladen wird nur, wenn Ladepreis / 0,95 + Mindest-Spreizung unter den Preisen liegt, die damit später gedeckt werden. Grenzen: Min-SoC (Sungrow) bis Ziel-SoC (Helfer); Hauslast-Schätzung aus Helfer. Restenergie am Ende wird mit dem günstigsten Preis der letzten 3 Stunden bewertet. Bei <1 ct Unterschied Eigenverbrauch; bei PV-Überschuss statt Halten Eigenverbrauch. Ohne Preise, bei flacher Kurve, ''Batterie nicht nutzen'' oder ''Wallbox mit Netzstrom laden'': Eigenverbrauch. Schaltet nur die Helfer, Modbus macht ''Batterie Steuerung über Schalter''. Wallbox: zieht ein Sparmodus-Lauf > 1 kW ohne PV-Deckung, wird aus Eigenverbrauch Halten (Netzladen bleibt erlaubt, parallel zum Auto). ''Akku sofort laden'' an: Planer pausiert ganz, 10 s nach dem Ausschalten wird neu geplant. Ladeplan: bei jedem Lauf wird der geplante Verlauf (laden/halten/eigen je Slot) als sensor.battery_charge_plan veröffentlicht (nur Anzeige).'
+triggers:
+- trigger: time_pattern
+  minutes: /15
+  id: takt
+- trigger: state
+  entity_id: input_boolean.planner_enabled
+  id: schalter
+- trigger: state
+  entity_id:
+  - input_boolean.battery_disabled
+  - input_boolean.wallbox_grid_charging
+  to: 'on'
+  id: konflikt
+- trigger: template
+  value_template: '{{ states(''sensor.battery_soc'') | float(0) >= states(''input_number.target_soc'') | float(80) }}'
+  id: ziel
+- trigger: homeassistant
+  event: start
+  id: start
+- trigger: state
+  entity_id:
+  - switch.wallbox_charging
+  - input_boolean.wallbox_eco
+  id: wallbox
+- trigger: state
+  entity_id: input_boolean.immediate_charge
+  to: 'off'
+  for:
+    seconds: 10
+  id: sofort
+- trigger: numeric_state
+  entity_id: sensor.wallbox_power
+  below: 1000
+  for:
+    minutes: 5
+  id: wallbox
+- trigger: state
+  entity_id: input_boolean.immediate_charge
+  to: 'on'
+  id: sofort_an
+actions:
+- choose:
+  - conditions:
+    - condition: state
+      entity_id: input_boolean.immediate_charge
+      state: 'on'
+    sequence:
+    - alias: 'Ladeplan: sofort'
+      continue_on_error: true
+      action: mqtt.publish
+      data:
+        topic: home/battery/charge_plan
+        retain: true
+        payload: '{"status":"sofort","text":"Sofort-Laden aktiv, Planer pausiert","chip":"","plan":"","fenster":[],"erstellt":"{{ now().isoformat() }}"}'
+    - stop: Akku sofort laden aktiv; Planer pausiert (keine Änderung an Netzladen/Reservieren)
+  - conditions:
+    - condition: or
+      conditions:
+      - condition: trigger
+        id: konflikt
+      - condition: state
+        entity_id: input_boolean.battery_disabled
+        state: 'on'
+      - condition: state
+        entity_id: input_boolean.wallbox_grid_charging
+        state: 'on'
+    sequence:
+    - action: input_boolean.turn_off
+      target:
+        entity_id: input_boolean.battery_hold
+    - alias: 'Ladeplan: pausiert'
+      continue_on_error: true
+      action: mqtt.publish
+      data:
+        topic: home/battery/charge_plan
+        retain: true
+        payload: '{"status":"pausiert","text":"Planer pausiert (Batterie nicht nutzen / Wallbox-Netzstrom)","chip":"","plan":"","fenster":[],"erstellt":"{{ now().isoformat() }}"}'
+    - stop: Vorrang für Nicht-nutzen oder Wallbox; Reservieren aus, Modbus bleibt bei der bestehenden Automation
+  - conditions:
+    - condition: state
+      entity_id: input_boolean.planner_enabled
+      state: 'off'
+    sequence:
+    - action: input_boolean.turn_off
+      target:
+        entity_id:
+        - input_boolean.battery_hold
+        - input_boolean.battery_grid_charge
+    - alias: 'Ladeplan: aus'
+      continue_on_error: true
+      action: mqtt.publish
+      data:
+        topic: home/battery/charge_plan
+        retain: true
+        payload: '{"status":"aus","text":"Planer aus","chip":"","plan":"","fenster":[],"erstellt":"{{ now().isoformat() }}"}'
+    - stop: Hauptschalter aus; zurück auf Eigenverbrauch
+- action: tibber.get_prices
+  continue_on_error: true
+  data:
+    start: '{{ today_at(''00:00:00'').strftime(''%Y-%m-%d %H:%M:%S'') }}'
+    end: '{{ (today_at(''00:00:00'') + timedelta(days=2)).strftime(''%Y-%m-%d %H:%M:%S'') }}'
+  response_variable: tibber_preise
+- variables:
+    modus_plan: "{%- set kap_kwh = 9.6 -%}\n{%- set lade_kw = 3.0 -%}\n{%- set eta = 0.95 -%}\n{%- set soc = states('sensor.battery_soc') | float(-1) -%}\n{%- set min_soc = states('sensor.battery_min_soc') | float(10) -%}\n{%- set ziel = states('input_number.target_soc') | float(80) -%}\n{%- set last_kw = states('input_number.house_load') | float(1.2) -%}\n{%- set spread = states('input_number.min_margin') | float(0.05) -%}\n{%- set puffer_kw = states('input_number.buffer') | float(0) -%}\n{%- set mppt = states('sensor.pv_power') | float(-1) -%}\n{%- set last_w = states('sensor.house_load_power') | float(-1) -%}\n{%- set pv_ueberschuss = mppt >= 0 and last_w >= 0 and (mppt - last_w) > 200 -%}\n{%- set e0 = [0, (soc - min_soc) / 100 * kap_kwh] | max -%}\n{%- set capmax = [e0, (ziel - min_soc) / 100 * kap_kwh] | max -%}\n{%- set homes = tibber_preise['prices'] if tibber_preise is mapping and tibber_preise['prices'] is mapping else {} -%}\n{%- set roh = (homes.values() | list)[0] if homes else [] -%}\n{%- set ns = namespace(slots=[]) -%}\n{%- for item in roh if item is mapping and item.price is number -%}\n  {%- set t = as_datetime(item.start_time) -%}\n  {%- if t is not none -%}\n    {%- set ns.slots = ns.slots + [{'start': as_local(t), 'price': item.price | float}] -%}\n  {%- endif -%}\n{%- endfor -%}\n{%- set slots = ns.slots | sort(attribute='start') -%}\n{%- set slot_h = 1.0 -%}\n{%- if slots | count >= 2 -%}\n  {%- set d = (slots[1].start - slots[0].start).total_seconds() / 3600 -%}\n  {%- if d > 0.05 -%}{%- set slot_h = d -%}{%- endif -%}\n{%- endif -%}\n{#- Optimale Planung per dynamischer Programmierung über die GANZE bekannte Preiskurve (heute + ggf. morgen).\n    Zustand = Akkuinhalt über Min-SoC in 0,1-kWh-Schritten (bis Ziel-SoC). Pro 15-min-Slot drei Möglichkeiten:\n      eigen  = Akku deckt die Hauslast (Schätzwert Helfer Hauslast),\n      halten = Netz deckt die Hauslast, Akku bleibt,\n      laden  = Netz deckt Hauslast + lädt mit 3 kW (Wirkungsgrad eta); jede geladene kWh kostet zusätzlich die Mindest-Spreizung als Sicherheitsaufschlag.\n    Rückwärts wird für jeden Füllstand der günstigste Weg bis zum Ende der bekannten Preise berechnet. Restenergie am Ende\n    wird mit dem günstigsten Preis der letzten 3 Stunden bewertet (sie spart später mindestens so viel).\n    Für den aktuellen Slot wird die günstigste Aktion gewählt; bei Gleichstand gilt Eigenverbrauch. -#}\n{%- set fut = slots | selectattr('start', '>', now() - timedelta(hours=slot_h)) | list -%}\n{%- set n = fut | count -%}\n{%- if soc < 0 or n < 2 -%}\n  eigen||||0\n{%- else -%}\n  {%- set pr = fut | map(attribute='price') | list -%}\n  {%- if (pr | max) - (pr | min) < spread -%}\n    eigen||||0\n  {%- else -%}\n    {%- set q = 0.1 -%}\n    {%- set kmax = (capmax / q) | round(0, 'floor') | int -%}\n    {%- set k0 = [(e0 / q) | round(0) | int, kmax] | min -%}\n    {%- set ls = [1, (slot_h * last_kw / q) | round(0) | int] | max -%}\n    {%- set cs = [1, (slot_h * lade_kw * eta / q) | round(0) | int] | max -%}\n    {%- set tail = pr[-((3 / slot_h) | int):] | min -%}\n    {#- Puffer: In teuren Slots (Preis über den günstigsten Ladekosten inkl. Spreizung) rechnet der Planer mit 'puffer_kw' mehr Hausverbrauch.\n        Er lädt dann in den günstigen Slots entsprechend mehr nach. puffer_kw = 0: ohne Wirkung. -#}\n    {%- set pe = (slot_h * puffer_kw / q) | round(0) | int -%}\n    {%- set thr = (pr | min) / eta + spread -%}\n    {%- set dp = namespace(v=[]) -%}\n    {%- set hist = namespace(v=[]) -%}\n    {%- for k in range(kmax + 1) -%}{%- set dp.v = dp.v + [k * q * tail] -%}{%- endfor -%}\n    {%- for t in range(n - 1, 0, -1) -%}\n      {%- set p = pr[t] -%}\n      {%- set lsx = ls + (pe if p > thr else 0) -%}\n      {%- set lkwh = lsx * q -%}\n      {%- set row = namespace(v=[]) -%}\n      {%- for k in range(kmax + 1) -%}\n        {%- set ke = [0, k - lsx] | max -%}\n        {%- set kl = [kmax, k + cs] | min -%}\n        {%- set ve = (lkwh - (k - ke) * q) * p - dp.v[ke] -%}\n        {%- set vh = lkwh * p - dp.v[k] -%}\n        {%- set vl = (lkwh + (kl - k) * q / eta) * p + (kl - k) * q * spread - dp.v[kl] -%}\n        {%- set row.v = row.v + [-([ve, vh, vl] | min)] -%}\n      {%- endfor -%}\n      {%- set hist.v = hist.v + [dp.v] -%}\n      {%- set dp.v = row.v -%}\n    {%- endfor -%}\n    {%- set p = pr[0] -%}\n    {%- set lkwh = ls * q -%}\n    {%- set ke = [0, k0 - ls] | max -%}\n    {%- set kl = [kmax, k0 + cs] | min -%}\n    {%- set ve = (lkwh - (k0 - ke) * q) * p - dp.v[ke] -%}\n    {%- set vh = lkwh * p - dp.v[k0] -%}\n    {%- set vl = (lkwh + (kl - k0) * q / eta) * p + (kl - k0) * q * spread - dp.v[kl] -%}\n    {%- set entscheid -%}\n    {%- if kl > k0 and vl < ([ve, vh] | min)  -%}\n      laden\n    {%- elif vh < ve  -%}\n      {{ 'eigen' if pv_ueberschuss else 'halten' }}\n    {%- else -%}\n      eigen\n    {%- endif -%}\n    {%- endset -%}\n    {#- Ladeplan (nur Anzeige): dieselben Entscheidungsregeln vorwärts über alle Slots, Start = aktueller Füllstand.\n        Code je Slot: L = laden, H = halten, E = Eigenverbrauch. Slot 0 = die tatsächliche Entscheidung oben. -#}\n    {%- set fw = namespace(k=k0, codes='', kwh=0.0) -%}\n    {%- for t in range(n) -%}\n      {%- set p = pr[t] -%}\n      {%- set lsx = ls if t == 0 else ls + (pe if p > thr else 0) -%}\n      {%- set vn = dp.v if t == 0 else hist.v[n - 1 - t] -%}\n      {%- set k = fw.k -%}\n      {%- set lkwh = lsx * q -%}\n      {%- set ke = [0, k - lsx] | max -%}\n      {%- set kl = [kmax, k + cs] | min -%}\n      {%- set ve = (lkwh - (k - ke) * q) * p - vn[ke] -%}\n      {%- set vh = lkwh * p - vn[k] -%}\n      {%- set vl = (lkwh + (kl - k) * q / eta) * p + (kl - k) * q * spread - vn[kl] -%}\n      {%- if kl > k and vl < ([ve, vh] | min)  -%}\n        {%- set fw.codes = fw.codes ~ 'L' -%}\n        {%- set fw.kwh = fw.kwh + (kl - k) * q / eta -%}\n        {%- set fw.k = kl -%}\n      {%- elif vh < ve  -%}\n        {%- set fw.codes = fw.codes ~ 'H' -%}\n      {%- else -%}\n        {%- set fw.codes = fw.codes ~ 'E' -%}\n        {%- set fw.k = ke -%}\n      {%- endif -%}\n    {%- endfor -%}\n    {%- set c0 = 'L' if (entscheid | trim) == 'laden' else ('H' if (entscheid | trim) == 'halten' else 'E') -%}\n    {{ entscheid | trim }}|{{ c0 ~ fw.codes[1:] }}|{{ fut[0].start.isoformat() }}|{{ (slot_h * 60) | round(0) | int }}|{{ fw.kwh | round(1) }}\n  {%- endif -%}\n{%- endif -%}"
+- variables:
+    modus: '{{ (modus_plan.split(''|'')[0]) | trim }}'
+- variables:
+    auto_zieht: '{#- Wallbox-Lauf im Sparmodus, der Strom aus dem Netz/Akku zieht: an UND (> 1 kW ODER erst < 5 min an) UND PV deckt die Hauslast nicht -#}
+
+      {%- set an = is_state(''switch.wallbox_charging'', ''on'') -%}
+
+      {%- set kw_w = states(''sensor.wallbox_power'') | float(0) -%}
+
+      {%- set an_s = (now() - states.switch.wallbox_charging.last_changed).total_seconds() if states.switch.wallbox_charging is not none else 0 -%}
+
+      {%- set mppt_w = states(''sensor.pv_power'') | float(-1) -%}
+
+      {%- set last_w = states(''sensor.house_load_power'') | float(-1) -%}
+
+      {%- set pv_deckt = mppt_w >= 0 and last_w >= 0 and mppt_w >= last_w -%}
+
+      {{ is_state(''input_boolean.wallbox_eco'', ''on'') and an and (kw_w > 1000 or an_s < 300) and not pv_deckt }}'
+    modus_final: '{{ ''halten'' if (modus == ''eigen'' and auto_zieht) else modus }}'
+- choose:
+  - conditions: '{{ modus_final == ''laden'' }}'
+    sequence:
+    - action: input_boolean.turn_on
+      target:
+        entity_id: input_boolean.battery_grid_charge
+  - conditions: '{{ modus_final == ''halten'' }}'
+    sequence:
+    - action: input_boolean.turn_on
+      target:
+        entity_id: input_boolean.battery_hold
+  default:
+  - action: input_boolean.turn_off
+    target:
+      entity_id:
+      - input_boolean.battery_hold
+      - input_boolean.battery_grid_charge
+- variables:
+    ladeplan: "{%- set parts = modus_plan.split('|') + ['', '', '', '', ''] -%}\n{%- set code = parts[1] -%}\n{%- set sm = parts[3] | int(15) -%}\n{%- set st = as_datetime(parts[2]) if parts[2] else none -%}\n{%- set ns = namespace(w=[], cur=none, fen=[]) -%}\n{%- if st is not none -%}\n  {%- for i in range(code | length) -%}\n    {%- if code[i] == 'L' -%}\n      {%- if ns.cur is none -%}{%- set ns.cur = i -%}{%- endif -%}\n    {%- elif ns.cur is not none -%}\n      {%- set ns.w = ns.w + [[ns.cur, i]] -%}\n      {%- set ns.cur = none -%}\n    {%- endif -%}\n  {%- endfor -%}\n  {%- if ns.cur is not none -%}{%- set ns.w = ns.w + [[ns.cur, code | length]] -%}{%- endif -%}\n  {%- for w in ns.w -%}\n    {%- set ns.fen = ns.fen + [{'von': as_local(st + timedelta(minutes=sm * w[0])).isoformat(), 'bis': as_local(st + timedelta(minutes=sm * w[1])).isoformat()}] -%}\n  {%- endfor -%}\n{%- endif -%}\n{%- set fen = ns.fen -%}\n{%- set jetzt = modus_final == 'laden' and ns.w | count > 0 and ns.w[0][0] == 0 -%}\n{%- set cur = fen[0] if jetzt else none -%}\n{%- set ni = 1 if jetzt else 0 -%}\n{%- set nxt = fen[ni] if fen | count > ni else none -%}\n{%- set c_bis = as_local(as_datetime(cur.bis)) if cur else none -%}\n{%- set n_von = as_local(as_datetime(nxt.von)) if nxt else none -%}\n{%- set n_bis = as_local(as_datetime(nxt.bis)) if nxt else none -%}\n{%- if jetzt -%}\n  {%- set status = 'active' -%}\n  {%- set chip = 'bis ' ~ c_bis.strftime('%H:%M') -%}\n  {%- set text = 'lädt bis ' ~ c_bis.strftime('%H:%M') ~ (', danach ' ~ n_von.strftime('%H:%M') ~ '–' ~ n_bis.strftime('%H:%M') if nxt else '') -%}\n{%- elif nxt is not none -%}\n  {%- set status = 'geplant' -%}\n  {%- set chip = n_von.strftime('%H:%M') -%}\n  {%- set text = 'lädt ' ~ n_von.strftime('%H:%M') ~ '–' ~ n_bis.strftime('%H:%M') -%}\n{%- else -%}\n  {%- set status = 'keins' -%}\n  {%- set chip = '' -%}\n  {%- set text = 'kein Laden geplant' -%}\n{%- endif -%}\n{{ {'status': status, 'text': text, 'chip': chip, 'modus': modus_final, 'plan': code, 'start': st.isoformat() if st else '', 'slot_min': sm, 'erstellt': now().isoformat(), 'fenster': ns.fen, 'naechste_ladung_start': (nxt.von if nxt else ''), 'naechste_ladung_ende': (nxt.bis if nxt else ''), 'laden_bis': (cur.bis if jetzt else ''), 'geplant_kwh': parts[4] | float(0)} | to_json }}"
+- alias: Ladeplan veröffentlichen (nur Anzeige, ändert nichts an der Steuerung)
+  continue_on_error: true
+  action: mqtt.publish
+  data:
+    topic: home/battery/charge_plan
+    retain: true
+    payload: '{{ ladeplan if ladeplan is string else ladeplan | to_json }}'
+mode: queued
+max: 5

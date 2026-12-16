@@ -1,0 +1,36 @@
+# Minimal example: the planner controls the battery directly, without helper
+# switches. Works with any integration that exposes "charge from grid",
+# "hold" and "self consumption" as switches, selects, numbers or services.
+alias: "Battery: dynamic planner"
+use_blueprint:
+  path: toomatoDE/dynamic_battery_planner.yaml
+  input:
+    price_sensor: sensor.electricity_price
+    battery_soc_sensor: sensor.battery_soc
+    battery_capacity: 10
+    charge_power: 3
+    efficiency: 0.95
+    min_soc: 10
+    target_soc: 100
+    house_load: 1.2
+    margin: 5
+    buffer: 0
+    action_charge:
+      # e.g. turn on a "charge from grid" switch
+      - action: switch.turn_on
+        target:
+          entity_id: switch.battery_grid_charge
+    action_hold:
+      - action: switch.turn_off
+        target:
+          entity_id: switch.battery_grid_charge
+      # e.g. set the minimum discharge power / hold mode of your inverter
+      - action: switch.turn_on
+        target:
+          entity_id: switch.battery_hold
+    action_self_consumption:
+      - action: switch.turn_off
+        target:
+          entity_id:
+            - switch.battery_grid_charge
+            - switch.battery_hold

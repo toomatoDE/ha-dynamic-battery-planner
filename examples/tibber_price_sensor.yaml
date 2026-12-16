@@ -1,0 +1,78 @@
+# Optional: provides sensor.electricity_price with the current price as state and
+# the attributes "prices" (today) and "prices_morgen" (tomorrow), each a list of
+# {"start_time": "...", "price": 0.25}. Uses the Tibber integration's
+# tibber.get_prices action and MQTT discovery for the sensor.
+#
+# Run once manually after creating it so the sensor is created.
+alias: "Tibber prices for today and tomorrow"
+mode: queued
+max: 2
+triggers:
+  - trigger: homeassistant
+    event: start
+  - trigger: time_pattern
+    minutes: "1"
+  - trigger: time
+    at: "13:15:00"
+actions:
+  - action: mqtt.publish
+    data:
+      topic: homeassistant/sensor/electricity_price/config
+      retain: true
+      payload: >-
+        {"name": "Electricity price", "unique_id": "electricity_price",
+         "default_entity_id": "sensor.electricity_price",
+         "state_topic": "home/electricity_price/state",
+         "json_attributes_topic": "home/electricity_price/attributes",
+         "unit_of_measurement": "EUR/kWh", "icon": "mdi:chart-bar",
+         "state_class": "measurement"}
+  - action: tibber.get_prices
+    continue_on_error: true
+    data:
+      start: "{{ today_at('00:00:00').strftime('%Y-%m-%d %H:%M:%S') }}"
+      end: "{{ (today_at('00:00:00') + timedelta(days=2)).strftime('%Y-%m-%d %H:%M:%S') }}"
+    response_variable: tibber_prices
+  - variables:
+      price_list: >-
+        {%- set homes = tibber_prices['prices'] if tibber_prices is mapping and tibber_prices['prices'] is mapping else {} -%}
+        {%- set raw = (homes.values() | list)[0] if homes else [] -%}
+        {%- set ns = namespace(slots=[]) -%}
+        {%- for item in raw if item is mapping and item.price is number -%}
+          {%- set t = as_datetime(item.start_time) -%}
+          {%- if t is not none -%}
+            {%- set ns.slots = ns.slots + [{'start_time': as_local(t).isoformat(), 'price': (item.price | float | round(4))}] -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {{ ns.slots | to_json }}
+  - condition: template
+    value_template: "{% set slots = price_list if price_list is not string else price_list | from_json %}{{ slots | count > 0 }}"
+  - variables:
+      current_price: >-
+        {%- set slots = price_list if price_list is not string else price_list | from_json -%}
+        {%- set ns = namespace(price=none) -%}
+        {%- for s in slots -%}
+          {%- set t = as_datetime(s.start_time) -%}
+          {%- if t is not none and t <= now() -%}{%- set ns.price = s.price -%}{%- endif -%}
+        {%- endfor -%}
+        {{ ns.price if ns.price is not none else slots[0].price }}
+  - action: mqtt.publish
+    data:
+      topic: home/electricity_price/state
+      retain: true
+      payload: "{{ current_price }}"
+  - action: mqtt.publish
+    data:
+      topic: home/electricity_price/attributes
+      retain: true
+      payload: >-
+        {%- set slots = price_list if price_list is not string else price_list | from_json -%}
+        {%- set cutoff = today_at('00:00:00') + timedelta(days=1) -%}
+        {%- set ns = namespace(today=[], tomorrow=[]) -%}
+        {%- for s in slots -%}
+          {%- set t = as_datetime(s.start_time) -%}
+          {%- if t is not none -%}
+            {%- if t < cutoff -%}{%- set ns.today = ns.today + [s] -%}
+            {%- else -%}{%- set ns.tomorrow = ns.tomorrow + [s] -%}{%- endif -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {{ {'prices': ns.today, 'prices_morgen': ns.tomorrow} | to_json }}

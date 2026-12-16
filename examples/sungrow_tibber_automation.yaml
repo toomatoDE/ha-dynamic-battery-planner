@@ -1,0 +1,75 @@
+# Example automation created from the blueprint, mirroring the original
+# Sungrow + Tibber setup. Replace the entity ids with your own.
+#
+# The original setup does not write to the inverter directly: the planner only
+# switches two helpers, and a separate "battery control" automation translates
+# them into inverter commands (see examples/sungrow_modbus_control.yaml):
+#   input_boolean.battery_grid_charge  on  -> forced charging from the grid
+#   input_boolean.battery_hold         on  -> battery does not discharge
+#   both off                               -> normal self-consumption
+alias: "Battery: dynamic planner (blueprint)"
+description: "Plans grid charging of the home battery on dynamic prices."
+use_blueprint:
+  path: toomatoDE/dynamic_battery_planner.yaml
+  input:
+    # Prices: sensor with attributes prices / prices_morgen (see tibber_price_sensor.yaml)
+    price_sensor: sensor.electricity_price
+    price_attribute_today: prices
+    price_attribute_tomorrow: prices_morgen
+
+    # Battery (Sungrow: use the battery SoC sensor the inverter itself uses)
+    battery_soc_sensor: sensor.battery_soc
+    battery_capacity: 9.6
+    charge_power: 3
+    efficiency: 0.95
+    min_soc: 10
+    min_soc_sensor: sensor.battery_min_soc
+    target_soc: 100
+    target_soc_entity: input_number.target_soc
+
+    # Planning
+    house_load: 1.2
+    house_load_entity: input_number.house_load
+    margin: 5
+    margin_entity: input_number.min_margin
+    buffer: 0.8
+    buffer_entity: input_number.buffer
+    pv_power_sensor: sensor.pv_power
+    load_power_sensor: sensor.house_load_power
+
+    # Switches / overrides
+    enable_entity: input_boolean.planner_enabled
+    pause_entities:
+      - input_boolean.battery_disabled
+      - input_boolean.wallbox_grid_charging
+    immediate_charge_entity: input_boolean.immediate_charge
+    wallbox_charging_entity: switch.wallbox_charging
+    wallbox_power_sensor: sensor.wallbox_power
+    wallbox_eco_entity: input_boolean.wallbox_eco
+
+    # Actions: same as the original planner
+    action_charge:
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.battery_grid_charge
+    action_hold:
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.battery_hold
+    action_self_consumption:
+      - action: input_boolean.turn_off
+        target:
+          entity_id:
+            - input_boolean.battery_hold
+            - input_boolean.battery_grid_charge
+    action_paused:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.battery_hold
+    action_publish_plan:
+      - action: mqtt.publish
+        data:
+          topic: home/battery/charge_plan
+          retain: true
+          payload: "{{ plan_json }}"
+    text_language: de

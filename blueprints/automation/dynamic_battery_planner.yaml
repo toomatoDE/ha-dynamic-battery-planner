@@ -1,0 +1,613 @@
+blueprint:
+  name: Dynamic battery planner
+  description: >-
+    Plans grid charging of a home battery on a dynamic electricity tariff (for example
+    Tibber 15-minute prices). Every 15 minutes it computes the cheapest schedule for the
+    whole known price curve (today, plus tomorrow once published) with dynamic programming
+    and picks one of three modes for the current slot: self-consumption (battery covers the
+    house load), hold (grid covers the house load, battery keeps its charge) or grid charging.
+    It does not talk to the inverter itself: you provide the actions that switch your battery
+    into "grid charging", "hold" and "self-consumption". Optionally it publishes the planned
+    schedule as JSON (for a plan sensor, see examples/).
+  domain: automation
+  author: toomatoDE
+  homeassistant:
+    min_version: 2024.10.0
+  source_url: https://github.com/toomatoDE/ha-dynamic-battery-planner/blob/main/blueprints/automation/dynamic_battery_planner.yaml
+  input:
+    prices:
+      name: Prices
+      icon: mdi:cash-clock
+      input:
+        price_sensor:
+          name: Price sensor
+          description: >-
+            Sensor whose attributes contain the price slots as lists of
+            {"start_time": "...", "price": 0.25} (price per kWh). Tibber, Nord Pool,
+            EnergyZero, aWATTar and EPEX based sensors use this format.
+          selector:
+            entity:
+              domain: sensor
+        price_attribute_today:
+          name: Attribute with today's prices
+          default: prices
+          selector:
+            text:
+        price_attribute_tomorrow:
+          name: Attribute with tomorrow's prices
+          description: Leave empty if the sensor has no separate attribute for tomorrow.
+          default: prices_morgen
+          selector:
+            text:
+    battery:
+      name: Battery
+      icon: mdi:home-battery
+      input:
+        battery_soc_sensor:
+          name: Battery state of charge
+          description: >-
+            SoC in %. Use the value your inverter uses for its minimum SoC limit
+            (for Sungrow: the battery SoC sensor, not the "usable" app value).
+          selector:
+            entity:
+              domain: sensor
+              device_class: battery
+        battery_capacity:
+          name: Battery capacity
+          description: Usable/nominal capacity in kWh.
+          default: 10
+          selector:
+            number:
+              min: 1
+              max: 200
+              step: 0.1
+              unit_of_measurement: kWh
+              mode: box
+        charge_power:
+          name: Grid charge power
+          description: Power the battery is charged from the grid with, in kW.
+          default: 3
+          selector:
+            number:
+              min: 0.1
+              max: 50
+              step: 0.1
+              unit_of_measurement: kW
+              mode: box
+        efficiency:
+          name: Round-trip efficiency
+          description: >-
+            Share of the energy drawn from the grid that can be used again later
+            (0.95 = 95 %). Charging losses are priced in with this factor.
+          default: 0.95
+          selector:
+            number:
+              min: 0.5
+              max: 1
+              step: 0.01
+              mode: box
+        min_soc:
+          name: Minimum SoC (fixed value)
+          description: Used when no minimum SoC sensor is selected below.
+          default: 10
+          selector:
+            number:
+              min: 0
+              max: 50
+              step: 1
+              unit_of_measurement: "%"
+              mode: box
+        min_soc_sensor:
+          name: Minimum SoC sensor (optional)
+          description: Sensor or helper with the minimum SoC in %, e.g. the inverter's reserve setting. Overrides the fixed value.
+          default: []
+          selector:
+            entity:
+        target_soc:
+          name: Target SoC (fixed value)
+          description: Upper limit the planner charges to.
+          default: 100
+          selector:
+            number:
+              min: 20
+              max: 100
+              step: 1
+              unit_of_measurement: "%"
+              mode: box
+        target_soc_entity:
+          name: Target SoC entity (optional)
+          description: input_number or sensor with the target SoC in %. Overrides the fixed value.
+          default: []
+          selector:
+            entity:
+    planning:
+      name: Planning
+      icon: mdi:chart-timeline-variant
+      input:
+        house_load:
+          name: Assumed house load (fixed value)
+          description: Average house consumption the battery has to cover, in kW.
+          default: 1.2
+          selector:
+            number:
+              min: 0
+              max: 20
+              step: 0.1
+              unit_of_measurement: kW
+              mode: box
+        house_load_entity:
+          name: Assumed house load entity (optional)
+          description: input_number or sensor in kW. Overrides the fixed value.
+          default: []
+          selector:
+            entity:
+        margin:
+          name: Minimum margin (fixed value)
+          description: >-
+            Safety surcharge in ct/kWh added to every kWh charged from the grid.
+            Grid charging only pays off if the later price is higher than
+            charge price / efficiency + margin.
+          default: 5
+          selector:
+            number:
+              min: 0
+              max: 50
+              step: 0.5
+              unit_of_measurement: ct/kWh
+              mode: box
+        margin_entity:
+          name: Minimum margin entity (optional)
+          description: input_number or sensor in EUR/kWh (e.g. 0.05). Overrides the fixed value.
+          default: []
+          selector:
+            entity:
+        buffer:
+          name: Consumption buffer (fixed value)
+          description: >-
+            Extra house load in kW assumed in expensive slots (price above cheapest
+            charge price / efficiency + margin). Makes the planner charge a bit more
+            in cheap slots. 0 = off.
+          default: 0
+          selector:
+            number:
+              min: 0
+              max: 10
+              step: 0.1
+              unit_of_measurement: kW
+              mode: box
+        buffer_entity:
+          name: Consumption buffer entity (optional)
+          description: input_number or sensor in kW. Overrides the fixed value.
+          default: []
+          selector:
+            entity:
+        pv_power_sensor:
+          name: PV power sensor (optional)
+          description: >-
+            Current PV production in W. Together with the house load power sensor it
+            detects PV surplus: then "hold" is replaced by self-consumption so the
+            surplus can charge the battery.
+          default: []
+          selector:
+            entity:
+              domain: sensor
+        load_power_sensor:
+          name: House load power sensor (optional)
+          description: Current total house consumption in W.
+          default: []
+          selector:
+            entity:
+              domain: sensor
+    switches:
+      name: Switches and overrides (optional)
+      icon: mdi:toggle-switch-outline
+      collapsed: true
+      input:
+        enable_entity:
+          name: Planner on/off switch
+          description: If set and off, the planner returns to self-consumption and stops.
+          default: []
+          selector:
+            entity:
+              domain:
+                - input_boolean
+                - switch
+        pause_entities:
+          name: Pause entities
+          description: >-
+            If any of these is on, the planner pauses and runs the "paused" actions
+            (original behaviour: release "hold"). Use for modes that must win over the
+            planner, e.g. "don't use battery".
+          default: []
+          selector:
+            entity:
+              multiple: true
+        immediate_charge_entity:
+          name: Immediate charge switch
+          description: While on, the planner pauses completely and changes nothing. 10 s after it turns off, the planner runs again.
+          default: []
+          selector:
+            entity:
+              domain:
+                - input_boolean
+                - switch
+        wallbox_charging_entity:
+          name: Wallbox charging switch
+          description: Wallbox "charging" switch/entity (on while the car charges). Leave empty to disable the wallbox rule.
+          default: []
+          selector:
+            entity:
+        wallbox_power_sensor:
+          name: Wallbox power sensor
+          description: Charging power of the wallbox in W.
+          default: []
+          selector:
+            entity:
+              domain: sensor
+        wallbox_eco_entity:
+          name: Wallbox eco/solar mode switch
+          description: >-
+            If on while the wallbox draws more than 1 kW (or started less than 5 min ago)
+            and PV does not cover the house load, "self-consumption" becomes "hold" so the
+            car does not drain the house battery. Grid charging stays allowed.
+          default: []
+          selector:
+            entity:
+    actions:
+      name: Actions
+      icon: mdi:play-box-outline
+      input:
+        action_charge:
+          name: Start grid charging
+          description: Switch the battery to forced charging from the grid (and end "hold").
+          default: []
+          selector:
+            action:
+        action_hold:
+          name: Hold battery
+          description: Stop the battery from discharging (and end grid charging).
+          default: []
+          selector:
+            action:
+        action_self_consumption:
+          name: Self-consumption
+          description: Back to normal self-consumption (end grid charging and "hold").
+          default: []
+          selector:
+            action:
+        action_paused:
+          name: Paused (optional)
+          description: Run when a pause entity is on. Default empty.
+          default: []
+          selector:
+            action:
+        action_publish_plan:
+          name: Publish plan (optional)
+          description: >-
+            Run after every planner run. The variable plan_json contains the plan as JSON
+            (status, text, chip, modus, plan, fenster, geplant_kwh, ...). Runs with
+            continue_on_error.
+          default: []
+          selector:
+            action:
+        text_language:
+          name: Language of plan texts
+          default: en
+          selector:
+            select:
+              options:
+                - label: English
+                  value: en
+                - label: Deutsch
+                  value: de
+
+triggers:
+  - trigger: time_pattern
+    minutes: /15
+    id: takt
+  - trigger: state
+    entity_id: !input price_sensor
+    id: preise
+  - trigger: homeassistant
+    event: start
+    id: start
+  - trigger: state
+    entity_id: !input enable_entity
+    id: schalter
+  - trigger: state
+    entity_id: !input pause_entities
+    to: 'on'
+    id: konflikt
+  # Re-plan on every SoC change (covers "target SoC reached"; extra runs are harmless).
+  - trigger: state
+    entity_id: !input battery_soc_sensor
+    id: soc
+  - trigger: state
+    entity_id: !input immediate_charge_entity
+    to: 'off'
+    for:
+      seconds: 10
+    id: sofort
+  - trigger: state
+    entity_id: !input immediate_charge_entity
+    to: 'on'
+    id: sofort_an
+  - trigger: state
+    entity_id: !input wallbox_charging_entity
+    id: wallbox
+  - trigger: state
+    entity_id: !input wallbox_eco_entity
+    id: wallbox
+  - trigger: numeric_state
+    entity_id: !input wallbox_power_sensor
+    below: 1000
+    for:
+      minutes: 5
+    id: wallbox
+actions:
+  - variables:
+      price_sensor: !input price_sensor
+      price_attribute_today: !input price_attribute_today
+      price_attribute_tomorrow: !input price_attribute_tomorrow
+      battery_soc_sensor: !input battery_soc_sensor
+      battery_capacity: !input battery_capacity
+      charge_power: !input charge_power
+      efficiency: !input efficiency
+      min_soc: !input min_soc
+      min_soc_sensor: !input min_soc_sensor
+      target_soc: !input target_soc
+      target_soc_entity: !input target_soc_entity
+      house_load: !input house_load
+      house_load_entity: !input house_load_entity
+      margin: !input margin
+      margin_entity: !input margin_entity
+      buffer: !input buffer
+      buffer_entity: !input buffer_entity
+      pv_power_sensor: !input pv_power_sensor
+      load_power_sensor: !input load_power_sensor
+      enable_entity: !input enable_entity
+      pause_entities: !input pause_entities
+      immediate_charge_entity: !input immediate_charge_entity
+      wallbox_charging_entity: !input wallbox_charging_entity
+      wallbox_power_sensor: !input wallbox_power_sensor
+      wallbox_eco_entity: !input wallbox_eco_entity
+      text_language: !input text_language
+      pause_active: >-
+        {% set ns = namespace(on=false) %}
+        {% for e in pause_entities %}{% if is_state(e, 'on') %}{% set ns.on = true %}{% endif %}{% endfor %}
+        {{ ns.on }}
+      immediate_active: "{{ immediate_charge_entity is string and is_state(immediate_charge_entity, 'on') }}"
+      planner_off: "{{ enable_entity is string and is_state(enable_entity, 'off') }}"
+  - choose:
+      - conditions: "{{ immediate_active }}"
+        sequence:
+          - variables:
+              plan_json: >-
+                {% set de = text_language == 'de' %}
+                {{ {'status': 'sofort', 'text': ('Sofort-Laden aktiv, Planer pausiert' if de else 'Immediate charging active, planner paused'), 'chip': '', 'plan': '', 'fenster': [], 'erstellt': now().isoformat()} | to_json }}
+          - alias: Publish plan (optional)
+            continue_on_error: true
+            sequence: !input action_publish_plan
+          - stop: Immediate charging active; planner paused (no change to charging/hold)
+      - conditions: "{{ pause_active or trigger.id | default('') == 'konflikt' }}"
+        sequence:
+          - sequence: !input action_paused
+          - variables:
+              plan_json: >-
+                {% set de = text_language == 'de' %}
+                {{ {'status': 'pausiert', 'text': ('Planer pausiert' if de else 'Planner paused'), 'chip': '', 'plan': '', 'fenster': [], 'erstellt': now().isoformat()} | to_json }}
+          - alias: Publish plan (optional)
+            continue_on_error: true
+            sequence: !input action_publish_plan
+          - stop: Pause entity on; planner paused
+      - conditions: "{{ planner_off }}"
+        sequence:
+          - sequence: !input action_self_consumption
+          - variables:
+              plan_json: >-
+                {% set de = text_language == 'de' %}
+                {{ {'status': 'aus', 'text': ('Planer aus' if de else 'Planner off'), 'chip': '', 'plan': '', 'fenster': [], 'erstellt': now().isoformat()} | to_json }}
+          - alias: Publish plan (optional)
+            continue_on_error: true
+            sequence: !input action_publish_plan
+          - stop: Planner switched off; back to self-consumption
+  - variables:
+      modus_plan: >-
+        {%- set kap_kwh = battery_capacity | float(10) -%}
+        {%- set lade_kw = charge_power | float(3) -%}
+        {%- set eta = efficiency | float(0.95) -%}
+        {%- set soc = states(battery_soc_sensor) | float(-1) -%}
+        {%- set min_soc_v = states(min_soc_sensor) | float(min_soc | float(10)) if min_soc_sensor is string else min_soc | float(10) -%}
+        {%- set ziel = states(target_soc_entity) | float(target_soc | float(100)) if target_soc_entity is string else target_soc | float(100) -%}
+        {%- set last_kw = states(house_load_entity) | float(house_load | float(1.2)) if house_load_entity is string else house_load | float(1.2) -%}
+        {%- set spread = states(margin_entity) | float((margin | float(5)) / 100) if margin_entity is string else (margin | float(5)) / 100 -%}
+        {%- set puffer_kw = states(buffer_entity) | float(buffer | float(0)) if buffer_entity is string else buffer | float(0) -%}
+        {%- set mppt = states(pv_power_sensor) | float(-1) if pv_power_sensor is string else -1 -%}
+        {%- set last_w = states(load_power_sensor) | float(-1) if load_power_sensor is string else -1 -%}
+        {%- set pv_ueberschuss = mppt >= 0 and last_w >= 0 and (mppt - last_w) > 200 -%}
+        {%- set e0 = [0, (soc - min_soc_v) / 100 * kap_kwh] | max -%}
+        {%- set capmax = [e0, (ziel - min_soc_v) / 100 * kap_kwh] | max -%}
+        {%- set heute = state_attr(price_sensor, price_attribute_today) if price_attribute_today is string and price_attribute_today != '' else [] -%}
+        {%- set morgen = state_attr(price_sensor, price_attribute_tomorrow) if price_attribute_tomorrow is string and price_attribute_tomorrow != '' else [] -%}
+        {%- set roh = (heute if heute is list else []) + (morgen if morgen is list else []) -%}
+        {%- set ns = namespace(slots=[]) -%}
+        {%- for item in roh if item is mapping and item.price is number -%}
+          {%- set t = as_datetime(item.start_time) -%}
+          {%- if t is not none -%}
+            {%- set ns.slots = ns.slots + [{'start': as_local(t), 'price': item.price | float}] -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- set slots = ns.slots | sort(attribute='start') -%}
+        {%- set slot_h = 1.0 -%}
+        {%- if slots | count >= 2 -%}
+          {%- set d = (slots[1].start - slots[0].start).total_seconds() / 3600 -%}
+          {%- if d > 0.05 -%}{%- set slot_h = d -%}{%- endif -%}
+        {%- endif -%}
+        {#- Optimal schedule by dynamic programming over the whole known price curve (today + tomorrow if available).
+            State = battery energy above min SoC in 0.1 kWh steps (up to target SoC). Three options per slot:
+              eigen  = battery covers the house load (assumed house load),
+              halten = grid covers the house load, battery keeps its charge,
+              laden  = grid covers the house load + charges with charge_power (efficiency eta); every charged kWh
+                       additionally costs the minimum margin as a safety surcharge.
+            Backwards, the cheapest path to the end of the known prices is computed for every fill level. Energy left
+            at the end is valued at the cheapest price of the last 3 hours (it saves at least that much later).
+            For the current slot the cheapest action is chosen; on a tie, self-consumption. -#}
+        {%- set fut = slots | selectattr('start', '>', now() - timedelta(hours=slot_h)) | list -%}
+        {%- set n = fut | count -%}
+        {%- if soc < 0 or n < 2 -%}
+          eigen||||0
+        {%- else -%}
+          {%- set pr = fut | map(attribute='price') | list -%}
+          {%- if (pr | max) - (pr | min) < spread -%}
+            eigen||||0
+          {%- else -%}
+            {%- set q = 0.1 -%}
+            {%- set kmax = (capmax / q) | round(0, 'floor') | int -%}
+            {%- set k0 = [(e0 / q) | round(0) | int, kmax] | min -%}
+            {%- set ls = [1, (slot_h * last_kw / q) | round(0) | int] | max -%}
+            {%- set cs = [1, (slot_h * lade_kw * eta / q) | round(0) | int] | max -%}
+            {%- set tail = pr[-((3 / slot_h) | int):] | min -%}
+            {#- Buffer: in expensive slots (price above the cheapest charging cost incl. margin) the planner assumes
+                'puffer_kw' more house consumption, so it charges correspondingly more in cheap slots. 0: no effect. -#}
+            {%- set pe = (slot_h * puffer_kw / q) | round(0) | int -%}
+            {%- set thr = (pr | min) / eta + spread -%}
+            {%- set dp = namespace(v=[]) -%}
+            {%- set hist = namespace(v=[]) -%}
+            {%- for k in range(kmax + 1) -%}{%- set dp.v = dp.v + [k * q * tail] -%}{%- endfor -%}
+            {%- for t in range(n - 1, 0, -1) -%}
+              {%- set p = pr[t] -%}
+              {%- set lsx = ls + (pe if p > thr else 0) -%}
+              {%- set lkwh = lsx * q -%}
+              {%- set row = namespace(v=[]) -%}
+              {%- for k in range(kmax + 1) -%}
+                {%- set ke = [0, k - lsx] | max -%}
+                {%- set kl = [kmax, k + cs] | min -%}
+                {%- set ve = (lkwh - (k - ke) * q) * p - dp.v[ke] -%}
+                {%- set vh = lkwh * p - dp.v[k] -%}
+                {%- set vl = (lkwh + (kl - k) * q / eta) * p + (kl - k) * q * spread - dp.v[kl] -%}
+                {%- set row.v = row.v + [-([ve, vh, vl] | min)] -%}
+              {%- endfor -%}
+              {%- set hist.v = hist.v + [dp.v] -%}
+              {%- set dp.v = row.v -%}
+            {%- endfor -%}
+            {%- set p = pr[0] -%}
+            {%- set lkwh = ls * q -%}
+            {%- set ke = [0, k0 - ls] | max -%}
+            {%- set kl = [kmax, k0 + cs] | min -%}
+            {%- set ve = (lkwh - (k0 - ke) * q) * p - dp.v[ke] -%}
+            {%- set vh = lkwh * p - dp.v[k0] -%}
+            {%- set vl = (lkwh + (kl - k0) * q / eta) * p + (kl - k0) * q * spread - dp.v[kl] -%}
+            {%- set entscheid -%}
+            {%- if kl > k0 and vl < ([ve, vh] | min) -%}
+              laden
+            {%- elif vh < ve -%}
+              {{ 'eigen' if pv_ueberschuss else 'halten' }}
+            {%- else -%}
+              eigen
+            {%- endif -%}
+            {%- endset -%}
+            {#- Plan (display only): the same decision rules forwards over all slots, starting at the current fill level.
+                Code per slot: L = charge, H = hold, E = self-consumption. Slot 0 = the actual decision above. -#}
+            {%- set fw = namespace(k=k0, codes='', kwh=0.0) -%}
+            {%- for t in range(n) -%}
+              {%- set p = pr[t] -%}
+              {%- set lsx = ls if t == 0 else ls + (pe if p > thr else 0) -%}
+              {%- set vn = dp.v if t == 0 else hist.v[n - 1 - t] -%}
+              {%- set k = fw.k -%}
+              {%- set lkwh = lsx * q -%}
+              {%- set ke = [0, k - lsx] | max -%}
+              {%- set kl = [kmax, k + cs] | min -%}
+              {%- set ve = (lkwh - (k - ke) * q) * p - vn[ke] -%}
+              {%- set vh = lkwh * p - vn[k] -%}
+              {%- set vl = (lkwh + (kl - k) * q / eta) * p + (kl - k) * q * spread - vn[kl] -%}
+              {%- if kl > k and vl < ([ve, vh] | min) -%}
+                {%- set fw.codes = fw.codes ~ 'L' -%}
+                {%- set fw.kwh = fw.kwh + (kl - k) * q / eta -%}
+                {%- set fw.k = kl -%}
+              {%- elif vh < ve -%}
+                {%- set fw.codes = fw.codes ~ 'H' -%}
+              {%- else -%}
+                {%- set fw.codes = fw.codes ~ 'E' -%}
+                {%- set fw.k = ke -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- set c0 = 'L' if (entscheid | trim) == 'laden' else ('H' if (entscheid | trim) == 'halten' else 'E') -%}
+            {{ entscheid | trim }}|{{ c0 ~ fw.codes[1:] }}|{{ fut[0].start.isoformat() }}|{{ (slot_h * 60) | round(0) | int }}|{{ fw.kwh | round(1) }}
+          {%- endif -%}
+        {%- endif -%}
+  - variables:
+      modus: "{{ (modus_plan.split('|')[0]) | trim }}"
+      auto_zieht: >-
+        {%- set wb = wallbox_charging_entity -%}
+        {%- if wb is not string or wallbox_eco_entity is not string -%}
+          false
+        {%- else -%}
+          {%- set an = is_state(wb, 'on') -%}
+          {%- set kw_w = states(wallbox_power_sensor) | float(0) if wallbox_power_sensor is string else 0 -%}
+          {%- set an_s = (now() - states[wb].last_changed).total_seconds() if states[wb] is not none else 0 -%}
+          {%- set mppt_w = states(pv_power_sensor) | float(-1) if pv_power_sensor is string else -1 -%}
+          {%- set last_w = states(load_power_sensor) | float(-1) if load_power_sensor is string else -1 -%}
+          {%- set pv_deckt = mppt_w >= 0 and last_w >= 0 and mppt_w >= last_w -%}
+          {{ is_state(wallbox_eco_entity, 'on') and an and (kw_w > 1000 or an_s < 300) and not pv_deckt }}
+        {%- endif -%}
+      modus_final: "{{ 'halten' if (modus == 'eigen' and auto_zieht) else modus }}"
+  - choose:
+      - conditions: "{{ modus_final == 'laden' }}"
+        sequence: !input action_charge
+      - conditions: "{{ modus_final == 'halten' }}"
+        sequence: !input action_hold
+    default: !input action_self_consumption
+  - variables:
+      ladeplan: >-
+        {%- set de = text_language == 'de' -%}
+        {%- set parts = modus_plan.split('|') + ['', '', '', '', ''] -%}
+        {%- set code = parts[1] -%}
+        {%- set sm = parts[3] | int(15) -%}
+        {%- set st = as_datetime(parts[2]) if parts[2] else none -%}
+        {%- set ns = namespace(w=[], cur=none, fen=[]) -%}
+        {%- if st is not none -%}
+          {%- for i in range(code | length) -%}
+            {%- if code[i] == 'L' -%}
+              {%- if ns.cur is none -%}{%- set ns.cur = i -%}{%- endif -%}
+            {%- elif ns.cur is not none -%}
+              {%- set ns.w = ns.w + [[ns.cur, i]] -%}
+              {%- set ns.cur = none -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- if ns.cur is not none -%}{%- set ns.w = ns.w + [[ns.cur, code | length]] -%}{%- endif -%}
+          {%- for w in ns.w -%}
+            {%- set ns.fen = ns.fen + [{'von': as_local(st + timedelta(minutes=sm * w[0])).isoformat(), 'bis': as_local(st + timedelta(minutes=sm * w[1])).isoformat()}] -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- set fen = ns.fen -%}
+        {%- set jetzt = modus_final == 'laden' and ns.w | count > 0 and ns.w[0][0] == 0 -%}
+        {%- set cur = fen[0] if jetzt else none -%}
+        {%- set ni = 1 if jetzt else 0 -%}
+        {%- set nxt = fen[ni] if fen | count > ni else none -%}
+        {%- set c_bis = as_local(as_datetime(cur.bis)) if cur else none -%}
+        {%- set n_von = as_local(as_datetime(nxt.von)) if nxt else none -%}
+        {%- set n_bis = as_local(as_datetime(nxt.bis)) if nxt else none -%}
+        {%- set w_until = 'lädt bis ' if de else 'charging until ' -%}
+        {%- set w_then = ', danach ' if de else ', then ' -%}
+        {%- set w_charges = 'lädt ' if de else 'charges ' -%}
+        {%- set w_none = 'kein Laden geplant' if de else 'no charging planned' -%}
+        {%- if jetzt -%}
+          {%- set status = 'active' -%}
+          {%- set chip = ('bis ' if de else 'until ') ~ c_bis.strftime('%H:%M') -%}
+          {%- set text = w_until ~ c_bis.strftime('%H:%M') ~ (w_then ~ n_von.strftime('%H:%M') ~ '–' ~ n_bis.strftime('%H:%M') if nxt else '') -%}
+        {%- elif nxt is not none -%}
+          {%- set status = 'geplant' -%}
+          {%- set chip = n_von.strftime('%H:%M') -%}
+          {%- set text = w_charges ~ n_von.strftime('%H:%M') ~ '–' ~ n_bis.strftime('%H:%M') -%}
+        {%- else -%}
+          {%- set status = 'keins' -%}
+          {%- set chip = '' -%}
+          {%- set text = w_none -%}
+        {%- endif -%}
+        {{ {'status': status, 'text': text, 'chip': chip, 'modus': modus_final, 'plan': code, 'start': st.isoformat() if st else '', 'slot_min': sm, 'erstellt': now().isoformat(), 'fenster': ns.fen, 'naechste_ladung_start': (nxt.von if nxt else ''), 'naechste_ladung_ende': (nxt.bis if nxt else ''), 'laden_bis': (cur.bis if jetzt else ''), 'geplant_kwh': parts[4] | float(0)} | to_json }}
+      plan_json: "{{ ladeplan if ladeplan is string else ladeplan | to_json }}"
+  - alias: Publish plan (optional)
+    continue_on_error: true
+    sequence: !input action_publish_plan
+mode: queued
+max: 5

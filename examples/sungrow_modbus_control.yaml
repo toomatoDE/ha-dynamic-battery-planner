@@ -1,0 +1,67 @@
+# Optional: translates the helper switches used by the example automation into
+# Sungrow hybrid inverter commands via the Modbus integration.
+# Based on the original setup (Sungrow SH-RT series, forced mode registers).
+# Check the register map of your inverter model before using it.
+#
+# Registers (Sungrow SH-RT hybrid):
+#   13049  EMS mode: 0 = self consumption, 2 = forced mode
+#   13050  forced mode command: 170 (0xAA) = charge, 187 (0xBB) = discharge, 204 (0xCC) = stop
+#   13051  forced mode power in W
+alias: "Battery: control via switches (Sungrow Modbus)"
+mode: queued
+max: 5
+triggers:
+  - trigger: state
+    entity_id:
+      - input_boolean.battery_grid_charge
+      - input_boolean.battery_hold
+actions:
+  # Keep the two helpers mutually exclusive
+  - if:
+      - condition: trigger
+        entity_id: input_boolean.battery_grid_charge
+        to: "on"
+      - condition: state
+        entity_id: input_boolean.battery_hold
+        state: "on"
+    then:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.battery_hold
+  - if:
+      - condition: trigger
+        entity_id: input_boolean.battery_hold
+        to: "on"
+      - condition: state
+        entity_id: input_boolean.battery_grid_charge
+        state: "on"
+    then:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.battery_grid_charge
+  - choose:
+      - conditions:
+          - condition: state
+            entity_id: input_boolean.battery_grid_charge
+            state: "on"
+        sequence:
+          - action: modbus.write_register
+            data: {hub: sungrow, slave: 1, address: 13049, value: 2}
+          - action: modbus.write_register
+            data: {hub: sungrow, slave: 1, address: 13051, value: 3000}
+          - action: modbus.write_register
+            data: {hub: sungrow, slave: 1, address: 13050, value: 170}
+      - conditions:
+          - condition: state
+            entity_id: input_boolean.battery_hold
+            state: "on"
+        sequence:
+          - action: modbus.write_register
+            data: {hub: sungrow, slave: 1, address: 13049, value: 2}
+          - action: modbus.write_register
+            data: {hub: sungrow, slave: 1, address: 13050, value: 204}
+    default:
+      - action: modbus.write_register
+        data: {hub: sungrow, slave: 1, address: 13050, value: 204}
+      - action: modbus.write_register
+        data: {hub: sungrow, slave: 1, address: 13049, value: 0}
