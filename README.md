@@ -200,7 +200,7 @@ attribute names are kept from the original German setup.
 - The actions must be safe on their own: the planner does not enforce timeouts (for example a
   maximum charging duration). Add safety limits in your battery control if needed.
 - Tested by comparing the template logic with the original automation (see `tests/`); the
-  blueprint itself has not yet been loaded in a live Home Assistant.
+  blueprint itself was tested in a separate Home Assistant 2026.2.3 test instance.
 
 ## Tests
 

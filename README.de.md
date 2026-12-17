@@ -200,7 +200,7 @@ geplant), `sofort` (Sofort-Laden aktiv), `pausiert` (pausiert), `aus` (Planer au
 - Die Aktionen müssen für sich sicher sein: Der Planer setzt keine Zeitlimits (zum Beispiel
   eine maximale Ladedauer) durch. Ergänze Sicherheitsgrenzen bei Bedarf in deiner Akku-Steuerung.
 - Getestet durch Vergleich der Template-Logik mit der ursprünglichen Automation (siehe
-  `tests/`); der Blueprint selbst wurde noch nicht in einem laufenden Home Assistant geladen.
+  `tests/`); der Blueprint selbst wurde in einer separaten Home-Assistant-Testinstanz (2026.2.3) getestet.
 
 ## Tests
 

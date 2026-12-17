@@ -233,5 +233,57 @@ class WallboxRule(unittest.TestCase):
         self.assertTrue(all(t["entity_id"] == [] for t in trig))
 
 
+class FinalMode(unittest.TestCase):
+    """modus_final must only turn self-consumption into hold when the wallbox rule is really true."""
+
+    NOW = dt.datetime(2026, 12, 7, 2, 0, tzinfo=H.TZ)
+
+    @staticmethod
+    def templates(inputs):
+        auto = H.blueprint_automation(inputs)
+        vars_ = {}
+        for a in auto["actions"]:
+            vars_.update(a.get("variables", {}))
+        return H.find_var(auto["actions"], "auto_zieht"), H.find_var(auto["actions"], "modus_final"), vars_
+
+    def final(self, inputs, states, modus, changed=None):
+        wb, mf, vars_ = self.templates(inputs)
+        az = H.render(wb, self.NOW, states, changed=changed, **vars_)
+        ctx = dict(vars_, modus=modus, auto_zieht=az)
+        return az, H.render(mf, self.NOW, states, changed=changed, **ctx)
+
+    def test_wallbox_not_configured_keeps_self_consumption(self):
+        # direct_switch_automation style: no wallbox inputs, auto_zieht renders the text 'false'
+        inputs = {"price_sensor": "sensor.electricity_price", "battery_soc_sensor": "sensor.battery_soc"}
+        for modus in ("eigen", "halten", "laden"):
+            az, final = self.final(inputs, {}, modus)
+            self.assertEqual(az, "false")
+            self.assertEqual(final, modus, f"modus={modus}, auto_zieht={az!r}")
+
+    def test_wallbox_configured_eco_off_and_on(self):
+        base = {"switch.wallbox_charging": "on", "sensor.wallbox_power": "3000",
+                "sensor.pv_power": "0", "sensor.house_load_power": "800"}
+        changed = {"switch.wallbox_charging": self.NOW - dt.timedelta(seconds=600)}
+        # eco off: self-consumption stays self-consumption
+        az, final = self.final(BP_INPUTS, dict(base, **{"input_boolean.wallbox_eco": "off"}), "eigen", changed)
+        self.assertEqual(az.lower(), "false")
+        self.assertEqual(final, "eigen")
+        # eco on, car charging, no PV surplus: self-consumption becomes hold
+        az, final = self.final(BP_INPUTS, dict(base, **{"input_boolean.wallbox_eco": "on"}), "eigen", changed)
+        self.assertEqual(az.lower(), "true")
+        self.assertEqual(final, "halten")
+        # the wallbox rule never changes charging or hold
+        for modus in ("laden", "halten"):
+            _, final = self.final(BP_INPUTS, dict(base, **{"input_boolean.wallbox_eco": "on"}), modus, changed)
+            self.assertEqual(final, modus)
+
+    def test_modus_final_accepts_boolean_and_text_values(self):
+        _, mf, vars_ = self.templates(BP_INPUTS)
+        for value, expected in ((True, "halten"), (False, "eigen"), ("true", "halten"), ("True", "halten"),
+                                ("false", "eigen"), ("False", "eigen"), (" false\n", "eigen")):
+            got = H.render(mf, self.NOW, {}, **dict(vars_, modus="eigen", auto_zieht=value))
+            self.assertEqual(got, expected, f"auto_zieht={value!r}")
+
+
 if __name__ == "__main__":
     unittest.main()

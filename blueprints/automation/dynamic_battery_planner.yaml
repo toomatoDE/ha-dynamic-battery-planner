@@ -550,7 +550,9 @@ actions:
           {%- set pv_deckt = mppt_w >= 0 and last_w >= 0 and mppt_w >= last_w -%}
           {{ is_state(wallbox_eco_entity, 'on') and an and (kw_w > 1000 or an_s < 300) and not pv_deckt }}
         {%- endif -%}
-      modus_final: "{{ 'halten' if (modus == 'eigen' and auto_zieht) else modus }}"
+      # auto_zieht may be a real boolean or the text 'false'/'true' (text is always truthy in
+      # templates, even 'false'), so compare its text form instead of using it directly.
+      modus_final: "{{ 'halten' if (modus == 'eigen' and (auto_zieht | string | trim | lower) == 'true') else modus }}"
   - choose:
       - conditions: "{{ modus_final == 'laden' }}"
         sequence: !input action_charge
