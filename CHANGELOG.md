@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.2 - 2026-12-17
+
+- Example `sungrow_tibber_automation.yaml`: the charge action now also turns off the hold
+  helper, and the hold action also turns off the grid-charge helper, so the two helpers are
+  never both on, even without the separate Modbus control automation.
+- Example `sungrow_modbus_control.yaml`: the mutual-exclusion checks used
+  `condition: trigger` with `entity_id`, which Home Assistant rejects, so the automation
+  was disabled. They now check `trigger.entity_id` in a template condition.
+
 ## 0.1.1 - 2026-12-17
 
 - Fixed: without configured wallbox entities the wallbox rule returned the text `false`,

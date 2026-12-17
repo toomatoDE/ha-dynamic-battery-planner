@@ -47,12 +47,20 @@ use_blueprint:
     wallbox_power_sensor: sensor.wallbox_power
     wallbox_eco_entity: input_boolean.wallbox_eco
 
-    # Actions: same as the original planner
+    # Actions: switch the helper switches (like the original planner, but each mode also ends the other)
+    # Each mode action also ends the other mode, so the helpers are never both on.
+    # The other helper is switched off first, so there is no moment where both are on.
     action_charge:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.battery_hold
       - action: input_boolean.turn_on
         target:
           entity_id: input_boolean.battery_grid_charge
     action_hold:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.battery_grid_charge
       - action: input_boolean.turn_on
         target:
           entity_id: input_boolean.battery_hold
